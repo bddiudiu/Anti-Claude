@@ -562,6 +562,8 @@
     const childCount = codeEl.childNodes ? codeEl.childNodes.length : 0;
     const firstNode = codeEl.firstChild;
     const lastNode = codeEl.lastChild;
+    const rawText = codeEl.textContent || '';
+    const textLen = rawText.length;
     const cached = codeBlockMetricCache.get(codeEl);
     if (
       cached &&
@@ -569,15 +571,14 @@
       cached.childCount === childCount &&
       cached.firstNode === firstNode &&
       cached.lastNode === lastNode &&
-      (childCount > 1 || (firstNode && firstNode.nodeValue === cached.singleText))
+      cached.textLen === textLen
     ) {
       return cached;
     }
     const lineNodes = codeEl.querySelectorAll('.code-line');
     let lines = lineNodes.length;
-    let txt = null;
+    let txt = rawText;
     if (lines === 0) {
-      txt = codeEl.textContent || '';
       lines = countLinesFast(txt);
     }
     let key = '';
@@ -588,7 +589,6 @@
         key = cached.key;
         hashTs = cached.hashTs;
       } else {
-        if (txt === null) txt = codeEl.textContent || '';
         key = `${lang}|${txt.length}|${hashTextFnv1a(txt)}`;
         hashTs = now;
       }
@@ -598,7 +598,7 @@
       childCount,
       firstNode,
       lastNode,
-      singleText: childCount <= 1 && firstNode ? firstNode.nodeValue : undefined,
+      textLen,
       lines,
       key,
       hashTs
@@ -1755,23 +1755,26 @@
       const cached = turnFileStatCache.get(k);
       if ((!cached || now - cached.ts > 15000) && !turnFileStatInFlight.has(k)) {
         missing.push(p);
-        turnFileStatInFlight.add(k);
       }
     }
     if (!missing.length) return;
+    const batch = missing.slice(0, 40);
+    const rest = missing.slice(40);
+    for (const p of batch) turnFileStatInFlight.add(normalizeFilePathKey(p));
     window
-      .__agProjectCall('statPaths', { paths: missing.slice(0, 40) }, 4000)
+      .__agProjectCall('statPaths', { paths: batch }, 4000)
       .then((res) => {
         if (disposed) return;
         const ts = Date.now();
         if (res && res.platform) turnFileMetaPlatform = res.platform;
         if (res && typeof res.hasVsCode === 'boolean') turnFileHasVsCode = res.hasVsCode;
-        const stats = (res && res.stats) || {};
-        for (const p of missing) {
+        const stats = res && res.stats && typeof res.stats === 'object' ? res.stats : null;
+        for (const p of batch) {
           const k = normalizeFilePathKey(p);
           turnFileStatInFlight.delete(k);
-          const st = stats[p] || { exists: true, isDir: false, isFile: true };
-          turnFileStatCache.set(k, { ts, ...st });
+          if (stats && Object.prototype.hasOwnProperty.call(stats, p) && stats[p]) {
+            turnFileStatCache.set(k, { ts, ...stats[p] });
+          }
         }
         if (turnFileStatCache.size > 400) {
           for (const oldKey of Array.from(turnFileStatCache.keys()).slice(0, 100)) {
@@ -1779,9 +1782,10 @@
           }
         }
         scheduleSync();
+        if (rest.length) requestMissingTurnFileStats(rest);
       })
       .catch(() => {
-        for (const p of missing) turnFileStatInFlight.delete(normalizeFilePathKey(p));
+        for (const p of batch) turnFileStatInFlight.delete(normalizeFilePathKey(p));
       });
   }
 
@@ -2168,9 +2172,10 @@
     if (!body) return;
     const rowsData = [];
     const needStat = [];
+    const statNow = Date.now();
     for (const it of items) {
       const st = turnFileStatCache.get(it.key);
-      if (!st) needStat.push(it.path);
+      if (!st || statNow - st.ts > 15000) needStat.push(it.path);
       if (st && st.exists === false && !it.edited) continue;
       rowsData.push({ it, st });
     }
@@ -2519,6 +2524,7 @@
   let lastQuotaUsageSig = '';
   let wasOvPaneGenerating = false;
   let quotaFetchInFlight = null;
+  let quotaAccountGen = 0;
   let quotaHoldTimer = 0;
   let quotaWarmupDone = false;
   let quotaPopoverOpen = false;
@@ -3555,6 +3561,8 @@
     if (foundTierName) {
       const nextAccountKey = `${foundEmail}|${foundTierId}|${foundTierName}`;
       if (cachedUserAccountKey && cachedUserAccountKey !== nextAccountKey) {
+        quotaAccountGen += 1;
+        quotaFetchInFlight = null;
         cachedQuotaGroups = null;
         lastQuotaFetchTs = 0;
         selectedQuotaGroupIdx = -1;
@@ -3617,9 +3625,17 @@
     }
     if (quotaFetchInFlight) return quotaFetchInFlight;
 
-    quotaFetchInFlight = invokeQuotaSummaryRpc(svc, forceRefresh)
+    const reqGen = quotaAccountGen;
+    const reqAccountKey = cachedUserAccountKey;
+    const reqPromise = invokeQuotaSummaryRpc(svc, forceRefresh)
       .then((res) => {
-        if (disposed) return [];
+        if (
+          disposed ||
+          reqGen !== quotaAccountGen ||
+          (reqAccountKey && cachedUserAccountKey && reqAccountKey !== cachedUserAccountKey)
+        ) {
+          return cachedQuotaGroups || [];
+        }
         const rawGroups = (res && res.response && res.response.groups) || (res && res.groups) || [];
         cachedQuotaGroups = rawGroups.filter((g) => g && Array.isArray(g.buckets) && g.buckets.length > 0);
         lastQuotaFetchTs = Date.now();
@@ -3646,8 +3662,9 @@
         return cachedQuotaGroups || [];
       })
       .finally(() => {
-        quotaFetchInFlight = null;
+        if (quotaFetchInFlight === reqPromise) quotaFetchInFlight = null;
       });
+    quotaFetchInFlight = reqPromise;
     return quotaFetchInFlight;
   }
 
@@ -4585,17 +4602,13 @@
       if (reduxApi) {
         if (nativeApi) {
           const reduxPick = reduxApi.orchestratorPick;
-          const nativePick = nativeApi.orchestratorPick;
           const mergedPick =
-            (reduxPick && typeof reduxPick.select === 'function') || (nativePick && typeof nativePick.select === 'function')
+            reduxPick && typeof reduxPick.select === 'function'
               ? {
-                  model: (reduxPick && reduxPick.model) || (nativePick && nativePick.model) || 0,
+                  model: reduxPick.model || (nativeApi.orchestratorPick && nativeApi.orchestratorPick.model) || 0,
                   select: (val) => {
                     try {
-                      if (reduxPick && typeof reduxPick.select === 'function') reduxPick.select(val);
-                    } catch {}
-                    try {
-                      if (nativePick && typeof nativePick.select === 'function') nativePick.select(val);
+                      reduxPick.select(val);
                     } catch {}
                   }
                 }
@@ -4617,12 +4630,6 @@
             ...(mergedPick ? { orchestratorPick: mergedPick } : {}),
             setSelectedModel: (opt) => {
               reduxApi.setSelectedModel(opt);
-              const match = nativeApi.modelOptions.find(
-                (o) => o && ((opt.value !== undefined && o.value === opt.value) || o.label === opt.label)
-              );
-              try {
-                nativeApi.setSelectedModel(match || opt);
-              } catch {}
             }
           };
         }
@@ -6644,7 +6651,9 @@
         await new Promise((r) => setTimeout(r, 30));
         current = resolveNativeRevertTarget(stObj.button) || current;
       }
+      let didRevert = false;
       await performNativeRevert(current);
+      didRevert = true;
       if (disposed || activeInlineEdit !== stObj) return;
       const textUnchanged = stObj.draftText === (stObj.target.text || '');
       const rebuiltRichItems =
@@ -6656,7 +6665,20 @@
         closeInlineEdit(false);
         await new Promise((r) => setTimeout(r, 360));
         if (disposed) return;
-        await agentPropsForRich.handleSubmit(rebuiltRichItems, Array.isArray(media) ? media : [], () => {});
+        try {
+          await agentPropsForRich.handleSubmit(rebuiltRichItems, Array.isArray(media) ? media : [], () => {});
+        } catch (submitErr) {
+          inlineUndoBusy = false;
+          try {
+            setComposerText(current.context, stObj.draftText);
+            const nextRoot = getComposerLexicalRoot(current.context);
+            if (nextRoot && typeof nextRoot.focus === 'function') nextRoot.focus();
+          } catch {}
+          showProjectsFloatingNotice(
+            L('原消息已撤回，重发失败，编辑内容已恢复至输入框', 'Message reverted; resend failed — draft restored to composer'),
+            3200
+          );
+        }
         return;
       }
       /* Preserve rich Lexical mention/slash/skill nodes restored by native revert when text was not modified */
@@ -7171,7 +7193,7 @@
     dispatchingSyntheticPointerCancel = false;
   }
   const onPinnedRowPointerDown = (ev) => {
-    if (disposed || ev.button !== 0 || ev.altKey) return;
+    if (!masterEnabled || disposed || ev.button !== 0 || ev.altKey) return;
     if (
       ev.target &&
       ev.target.closest &&
@@ -7210,7 +7232,7 @@
     };
   };
   const onPinnedRowPointerMove = (ev) => {
-    if (!pinnedDragState || disposed) return;
+    if (!masterEnabled || !pinnedDragState || disposed) return;
     if (ev.altKey) {
       clearPinnedComposerDropHighlights();
       return;
@@ -7261,7 +7283,7 @@
     const st = pinnedDragState;
     pinnedDragState = null;
     clearPinnedComposerDropHighlights();
-    if (!st.active || disposed || ev.altKey) return;
+    if (!masterEnabled || !st.active || disposed || ev.altKey) return;
     const hit = findComposerUnderPoint(ev.clientX, ev.clientY);
     if (!hit) return;
     if (hit.kind === 'project') {
@@ -10144,9 +10166,15 @@
             fallbackRestore();
             return;
           }
-          const addedEntry = Array.isArray(afterList)
-            ? afterList.find((item) => !beforeSnapshot.includes(item)) || afterList[afterList.length - 1]
-            : null;
+          const targetLower = fileName.toLowerCase();
+          const getAttName = (it) =>
+            String(it?.description || it?.displayName || it?.name || it?.fileName || '')
+              .trim()
+              .toLowerCase();
+          const addedCandidates = Array.isArray(afterList) ? afterList.filter((item) => !beforeSnapshot.includes(item)) : [];
+          const addedEntry =
+            addedCandidates.find((item) => getAttName(item) === targetLower) ||
+            (addedCandidates.length === 1 && !getAttName(addedCandidates[0]) ? addedCandidates[0] : null);
           showPasteAttachUndoPill({
             anchorEl: target.boxEl,
             fileName,
@@ -10160,14 +10188,8 @@
                   const curList = (ref.getMediaAttachments() || []).slice();
                   let rmIdx = addedEntry ? curList.indexOf(addedEntry) : -1;
                   if (rmIdx === -1) {
-                    const targetLower = fileName.toLowerCase();
                     for (let i = curList.length - 1; i >= 0; i--) {
-                      const nm = String(
-                        curList[i]?.description || curList[i]?.displayName || curList[i]?.name || curList[i]?.fileName || ''
-                      )
-                        .trim()
-                        .toLowerCase();
-                      if (nm === targetLower) {
+                      if (getAttName(curList[i]) === targetLower) {
                         rmIdx = i;
                         break;
                       }
@@ -10640,6 +10662,7 @@
   }
 
   let prefsSyncRetryTimer = 0;
+  let pendingModPatch = {};
   function persistUiPrefsToDaemon(explicitTs = 0) {
     const updatedAt = explicitTs > 0 ? explicitTs : Date.now();
     localModOverrides._ts = updatedAt;
@@ -10655,9 +10678,11 @@
         modulesPayload[modKey] = Boolean(SAVED_FEAT[featKey]);
       }
     }
+    const patchSnapshot = Object.assign({}, pendingModPatch);
     const reqPayload = {
       updatedAt,
       modules: modulesPayload,
+      ...(Object.keys(patchSnapshot).length > 0 ? { patchModules: patchSnapshot } : {}),
       cjkFontScale: currentCjkScale,
       longPasteThreshold: currentLongPasteThreshold,
       uiState: {
@@ -10669,14 +10694,18 @@
       .__agProjectCall('saveUiPrefs', reqPayload, 5000)
       .then((res) => {
         if (disposed) return;
-        if (!res || !res.ok) {
-          cancelLater(prefsSyncRetryTimer);
-          prefsSyncRetryTimer = later(() => {
-            if (!disposed && typeof window.__agProjectCall === 'function') {
-              window.__agProjectCall('saveUiPrefs', reqPayload, 5000).catch(() => {});
-            }
-          }, 450);
+        if (res && res.ok) {
+          for (const k of Object.keys(patchSnapshot)) {
+            if (pendingModPatch[k] === patchSnapshot[k]) delete pendingModPatch[k];
+          }
+          return;
         }
+        cancelLater(prefsSyncRetryTimer);
+        prefsSyncRetryTimer = later(() => {
+          if (!disposed && typeof window.__agProjectCall === 'function') {
+            window.__agProjectCall('saveUiPrefs', reqPayload, 5000).catch(() => {});
+          }
+        }, 450);
       })
       .catch(() => {});
   }
@@ -10745,9 +10774,12 @@
     if (val === masterEnabled) return;
     masterEnabled = val;
     localModOverrides.antiClaudeEnabled = val;
+    pendingModPatch.antiClaudeEnabled = val;
     syncEffectiveFeat();
 
     if (!masterEnabled) {
+      pinnedDragState = null;
+      clearPinnedComposerDropHighlights();
       applyUiI18nState(false);
       closeClaudeModelPopover();
       closeQuotaPopover();
@@ -10843,6 +10875,7 @@
 
   const onMasterShortcutKeyDown = (e) => {
     if (disposed || !e || !e.altKey || !e.shiftKey || e.metaKey || e.ctrlKey || e.repeat) return;
+    if (typeof window !== 'undefined' && window.location && window.location.protocol === 'plugin:') return;
     const isKeyA = e.code === 'KeyA' || String(e.key || '').toLowerCase() === 'a';
     if (!isKeyA) return;
     const t = e.target;
@@ -10857,14 +10890,17 @@
   function setModuleOverride(modKey, featKey, nextBool) {
     const val = Boolean(nextBool);
     localModOverrides[modKey] = val;
+    pendingModPatch[modKey] = val;
     SAVED_FEAT[featKey] = val;
     if (featKey === 'turnEndFold' && val && SAVED_FEAT.stepUnfold) {
       localModOverrides.claudeUxStepUnfold = false;
+      pendingModPatch.claudeUxStepUnfold = false;
       SAVED_FEAT.stepUnfold = false;
       syncEffectiveFeat();
       applyImmediateFeatureEffects('stepUnfold', false);
     } else if (featKey === 'stepUnfold' && val && SAVED_FEAT.turnEndFold) {
       localModOverrides.claudeUxTurnEndFold = false;
+      pendingModPatch.claudeUxTurnEndFold = false;
       SAVED_FEAT.turnEndFold = false;
       syncEffectiveFeat();
       applyImmediateFeatureEffects('turnEndFold', false);
@@ -12712,7 +12748,11 @@
     if (!s) return '';
     if (!/^file:\/\//i.test(s)) return s;
     try {
-      let p = decodeURIComponent(new URL(s).pathname);
+      const u = new URL(s);
+      let p = decodeURIComponent(u.pathname);
+      if (u.hostname && u.hostname.toLowerCase() !== 'localhost') {
+        return `//${u.hostname}${p}`;
+      }
       if (/^\/[A-Za-z]:/.test(p)) p = p.slice(1);
       return p;
     } catch {
@@ -13903,44 +13943,57 @@
           );
           return { ok: false, error: errMsg };
         }
-        const existingFiles = (Array.isArray(cur.files) ? cur.files : []).map((f) => ({
-          action: 'keep',
-          relPath: f.relPath,
-          name: f.name,
-          absPath: f.absPath
-        }));
-        const existingFolders = (Array.isArray(cur.extraFolders) ? cur.extraFolders : []).map((f) => ({
-          name: f.name,
-          absPath: f.absPath
-        }));
-        const draft = {
-          instructions: cur.instructions || '',
-          files: existingFiles,
-          extraFolders: existingFolders
+        const submitWithCurrent = async (snapshot) => {
+          const existingFiles = (Array.isArray(snapshot.files) ? snapshot.files : []).map((f) => ({
+            action: 'keep',
+            relPath: f.relPath,
+            name: f.name,
+            absPath: f.absPath
+          }));
+          const existingFolders = (Array.isArray(snapshot.extraFolders) ? snapshot.extraFolders : []).map((f) => ({
+            name: f.name,
+            absPath: f.absPath
+          }));
+          const draft = {
+            instructions: snapshot.instructions || '',
+            files: existingFiles,
+            extraFolders: existingFolders
+          };
+          const updated =
+            typeof mutator === 'function'
+              ? mutator(draft)
+              : mutator && typeof mutator === 'object'
+                ? Object.assign({}, draft, mutator)
+                : null;
+          if (!updated) return { ok: true, skipped: true };
+          return window.__agProjectCall(
+            'saveContext',
+            {
+              dirPath: dirKey,
+              ...(snapshot.revision ? { expectedRevision: snapshot.revision } : {}),
+              instructions: updated.instructions,
+              files: updated.files.map((x) =>
+                x.action === 'keep'
+                  ? { action: 'keep', relPath: x.relPath, name: x.name }
+                  : x.action === 'add'
+                    ? { action: 'add', sourcePath: x.sourcePath, name: x.name }
+                    : { action: 'addContent', name: x.name, base64: x.base64 }
+              ),
+              extraFolders: updated.extraFolders
+            },
+            30000
+          );
         };
-        const updated =
-          typeof mutator === 'function'
-            ? mutator(draft)
-            : mutator && typeof mutator === 'object'
-              ? Object.assign({}, draft, mutator)
-              : null;
-        if (!updated) return { ok: true, skipped: true };
-        const saved = await window.__agProjectCall(
-          'saveContext',
-          {
-            dirPath: dirKey,
-            instructions: updated.instructions,
-            files: updated.files.map((x) =>
-              x.action === 'keep'
-                ? { action: 'keep', relPath: x.relPath, name: x.name }
-                : x.action === 'add'
-                  ? { action: 'add', sourcePath: x.sourcePath, name: x.name }
-                  : { action: 'addContent', name: x.name, base64: x.base64 }
-            ),
-            extraFolders: updated.extraFolders
-          },
-          30000
-        );
+        let saved = await submitWithCurrent(cur);
+        if (saved && !saved.ok && saved.error === 'revision_conflict') {
+          const fresh =
+            (saved.current && saved.current.ok ? saved.current : null) ||
+            (await window.__agProjectCall('readContext', { dirPath: dirKey }, 8000));
+          if (fresh && fresh.ok) {
+            projectsContextMap[dirKey] = fresh;
+            saved = await submitWithCurrent(fresh);
+          }
+        }
         if (!disposed && saved && saved.ok) {
           projectsContextMap[dirKey] = saved;
           if (projectsViewOpen) renderProjectsView();
@@ -14793,7 +14846,7 @@
             fromContextMenu: true,
             allowRename: false,
             onAfterMutate: () => {
-              if (projectsViewOpen) renderProjectsSurface();
+              if (projectsViewOpen) renderProjectsView();
             }
           }
         );
@@ -17121,7 +17174,8 @@
           });
         } else {
           const addLbl = actWrap.querySelector('#ag-cust-add-skill-btn span');
-          if (addLbl) addLbl.textContent = L('添加技能', 'Add skill');
+          const nextAddSkill = L('添加技能', 'Add skill');
+          if (addLbl && addLbl.textContent !== nextAddSkill) addLbl.textContent = nextAddSkill;
         }
       }
     }
@@ -17157,7 +17211,8 @@
           });
         } else {
           const addLbl = actWrap.querySelector('#ag-cust-add-agent-btn span');
-          if (addLbl) addLbl.textContent = L('新建子 Agent', 'New subagent');
+          const nextAddAgent = L('新建子 Agent', 'New subagent');
+          if (addLbl && addLbl.textContent !== nextAddAgent) addLbl.textContent = nextAddAgent;
         }
       }
     }
@@ -18491,7 +18546,7 @@
   }
 
   const OWN_SEL =
-    '.ag-collapse-ghost, .ag-orbit-dots, .ag-elapsed-timer, .ag-turn-proc-bar, .ag-turn-files-card, #ag-file-action-menu, #ag-file-openwith-sub, #ag-claude-ctx-ring, #ag-claude-quota-popover, #ag-claude-model-popover, #ag-claude-model-subpop, #ag-claude-model-tripop, .ag-claude-inline-editor, .ag-claude-folder-badges, #ag-claude-recent-section, #ag-recent-row-menu, #ag-file-context-menu, #ag-paste-attach-pill, #ag-project-action-menu, #ag-claude-ux-settings-nav, #ag-claude-ux-settings-panel, #ag-settings-stats-wrap, .ag-settings-subhdr-chev, #ag-claude-projects-nav-btn, #ag-claude-projects-drawer, #ag-claude-projects-view, #ag-claude-project-modal, .ag-code-fold-toggle, .ag-code-fold-bar, #ag-claude-ov-sections';
+    '.ag-collapse-ghost, .ag-orbit-dots, .ag-elapsed-timer, .ag-turn-proc-bar, .ag-turn-files-card, #ag-file-action-menu, #ag-file-openwith-sub, #ag-claude-ctx-ring, #ag-claude-quota-popover, #ag-claude-model-popover, #ag-claude-model-subpop, #ag-claude-model-tripop, .ag-claude-inline-editor, .ag-claude-folder-badges, #ag-claude-recent-section, #ag-recent-row-menu, #ag-file-context-menu, #ag-paste-attach-pill, #ag-project-action-menu, #ag-claude-ux-settings-nav, #ag-claude-ux-settings-panel, #ag-settings-stats-wrap, .ag-settings-subhdr-chev, #ag-claude-projects-nav-btn, #ag-claude-projects-drawer, #ag-claude-projects-view, #ag-claude-project-modal, .ag-code-fold-toggle, .ag-code-fold-bar, #ag-claude-ov-sections, #ag-cust-skill-actions, #ag-cust-agent-actions, #ag-master-toggle-toast';
   const CLASS_WATCH_SEL =
     '[id="antigravity.agentSidePanelInputBox"], [data-testid="tool-group-collapsible"], [data-testid="worked-for-collapsible"], [data-testid="progress-updates-collapsible"], [data-testid="ephemeral-tool-status"]';
 

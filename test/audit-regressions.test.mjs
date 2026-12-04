@@ -6373,3 +6373,199 @@ test('[Long Paste Attach] daemon saveUiPrefs persists claudeUxLongPasteAttach & 
     window.close();
   }
 });
+
+test('[Codex Audit P0] project revision conflict protection, symlink escape guard, dirty-worktree pull skip, and foreign daemon/vscode-file rejection', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const daemon = await import(pathToFileURL(path.join(REPO, 'core', 'daemon.mjs')).href);
+  const inst = await import(pathToFileURL(path.join(REPO, 'install.mjs')).href);
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ac-codex-p0-'));
+  const projDir = path.join(tmpRoot, 'proj');
+  const outsideFile = path.join(tmpRoot, 'outside-secret.txt');
+  const srcA = path.join(tmpRoot, 'A.txt');
+  fs.mkdirSync(projDir, { recursive: true });
+  fs.writeFileSync(outsideFile, 'ORIGINAL_OUTSIDE\n');
+  fs.writeFileSync(srcA, 'attachment A\n');
+
+  try {
+    /* #01: Revision conflict prevents Window B from wiping Window A's newly added attachment */
+    const init = daemon.saveProjectContext({ dirPath: projDir, instructions: 'Base rules' }, { registryFile: null });
+    assert.equal(init.ok, true);
+    assert.ok(typeof init.revision === 'string' && init.revision.length >= 8);
+
+    const winA = daemon.saveProjectContext(
+      { dirPath: projDir, expectedRevision: init.revision, files: [{ action: 'add', sourcePath: srcA, name: 'A.txt' }] },
+      { registryFile: null }
+    );
+    assert.equal(winA.ok, true);
+    assert.equal(winA.files.length, 1);
+    const managedA = winA.files[0].absPath;
+    assert.equal(fs.existsSync(managedA), true);
+
+    const winBStale = daemon.saveProjectContext(
+      { dirPath: projDir, expectedRevision: init.revision, instructions: 'Edited in B', files: [] },
+      { registryFile: null }
+    );
+    assert.equal(winBStale.ok, false);
+    assert.equal(winBStale.error, 'revision_conflict');
+    assert.equal(fs.existsSync(managedA), true, 'stale save must NOT delete concurrent attachment A.txt');
+
+    /* #02: Symlinked AGENTS.md pointing outside project directory is rejected */
+    const symProj = path.join(tmpRoot, 'sym-proj');
+    fs.mkdirSync(symProj, { recursive: true });
+    fs.symlinkSync(outsideFile, path.join(symProj, 'AGENTS.md'));
+    const symRes = daemon.saveProjectContext({ dirPath: symProj, instructions: 'Overwrite!' }, { registryFile: null });
+    assert.equal(symRes.ok, false);
+    assert.equal(symRes.error, 'unsafe_symlink_target');
+    assert.equal(fs.readFileSync(outsideFile, 'utf8'), 'ORIGINAL_OUTSIDE\n', 'outside symlink target untouched');
+
+    /* #04: pullSelfRepoIfGit skips dirty worktree */
+    const gitDir = path.join(tmpRoot, 'dirty-repo');
+    fs.mkdirSync(gitDir, { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: gitDir });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: gitDir });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: gitDir });
+    fs.writeFileSync(path.join(gitDir, 'tracked.txt'), 'v1\n');
+    execFileSync('git', ['add', 'tracked.txt'], { cwd: gitDir });
+    execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: gitDir });
+    fs.writeFileSync(path.join(gitDir, 'tracked.txt'), 'uncommitted local edit\n');
+    const pullRes = inst.pullSelfRepoIfGit(gitDir);
+    assert.equal(pullRes.pulled, false);
+    assert.equal(pullRes.reason, 'dirty_worktree');
+    assert.equal(fs.readFileSync(path.join(gitDir, 'tracked.txt'), 'utf8'), 'uncommitted local edit\n');
+
+    /* #05 & #20: Foreign Electron vscode-file workbench & foreign daemon.mjs rejected */
+    assert.equal(
+      daemon.isOwnDaemonProcess(55555, {
+        killProbe: () => true,
+        commandReader: () => '/usr/bin/node /opt/other-product/daemon.mjs --serve'
+      }),
+      false,
+      'foreign daemon.mjs is NOT recognized as Anti-Claude daemon'
+    );
+    assert.equal(
+      inst.isMatchingDaemonPid(55555, undefined, {
+        killProbe: () => true,
+        commandReader: () => '/usr/bin/node /opt/other-product/daemon.mjs --serve'
+      }),
+      false,
+      'installer rejects foreign daemon.mjs'
+    );
+    if (JSDOM) {
+      const foreignVs = new JSDOM('<!doctype html><html><head><title>Visual Studio Code</title></head><body></body></html>', {
+        runScripts: 'outside-only',
+        url: 'vscode-file://vscode-app/workbench.html',
+        userAgent: 'Mozilla/5.0 Code/1.99.0 Electron/34.0.0 Chrome/132.0.0.0 Safari/537.36'
+      });
+      assert.equal(foreignVs.window.eval(daemon.HOST_IDENTITY_PROBE_EXPR), 'non_host', 'foreign vscode-file workbench rejected');
+      foreignVs.window.close();
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('[Codex Audit P1 · Master Switch & Prefs] paused state ignores Pinned row drag and saveUiPrefs patchModules preserves concurrent toggles', { skip: skipDom }, async () => {
+  const daemon = await import(pathToFileURL(path.join(REPO, 'core', 'daemon.mjs')).href);
+  /* #08: patchModules merges only delta keys & stale full snapshot is ignored */
+  const before = daemon.saveUiPrefs({
+    updatedAt: Date.now() + 5000,
+    patchModules: { claudeUxCodeFold: false }
+  });
+  assert.equal(before.ok, true);
+  const stale = daemon.saveUiPrefs({
+    updatedAt: 1000,
+    modules: { claudeUxCodeFold: true }
+  });
+  assert.equal(stale.staleIgnored, true);
+  assert.equal(stale.modules.claudeUxCodeFold, false, 'stale full snapshot did not overwrite newer preference');
+  /* Restore user pref cleanly */
+  daemon.saveUiPrefs({ updatedAt: Date.now() + 6000, patchModules: { claudeUxCodeFold: true } });
+
+  /* #07: Paused state does not intercept Pinned conversation pointer drag */
+  const customJsSrc = fs.readFileSync(path.join(REPO, 'user', 'custom.js'), 'utf8');
+  const dom = new JSDOM(
+    `<!doctype html><html><body>
+      <div class="bg-sidebar">
+        <div data-testid="conversation-row-sidebar" data-cascade-id="c-pin" data-pinned="true"><a href="/c/c-pin">Pinned</a></div>
+      </div>
+      <div data-testid="conversation-view" data-cascade-id="c-target">
+        <div id="antigravity.agentSidePanelInputBox" data-testid="agent-input-box"></div>
+      </div>
+    </body></html>`,
+    { url: 'http://127.0.0.1/c/c-target', pretendToBeVisual: true, runScripts: 'outside-only' }
+  );
+  const { window } = dom;
+  const doc = window.document;
+  window.ctx = { modules: { antiClaudeEnabled: false }, onCleanup: () => {} };
+  window.eval(customJsSrc);
+  try {
+    const row = doc.querySelector('[data-cascade-id="c-pin"]');
+    row.dispatchEvent(new window.MouseEvent('pointerdown', { bubbles: true, cancelable: true, button: 0, clientX: 20, clientY: 20 }));
+    window.dispatchEvent(new window.MouseEvent('pointermove', { bubbles: true, cancelable: true, clientX: 120, clientY: 120 }));
+    const upEv = new window.MouseEvent('pointerup', { bubbles: true, cancelable: true, clientX: 120, clientY: 120 });
+    window.dispatchEvent(upEv);
+    assert.equal(upEv.defaultPrevented, false, 'paused master switch must not hijack Pinned row drag');
+    assert.equal(doc.documentElement.hasAttribute('data-ag-pinned-chat-drop'), false);
+  } finally {
+    window.__agClaudeUxDispose();
+    window.close();
+  }
+});
+
+test('[Codex Audit P2 · Streaming CodeFold, i18n Duplicates & CLI UTF-8] single-element streamed code block folds, i18n has zero duplicate keys, and statusline decodes split UTF-8', { skip: skipDom }, async () => {
+  /* #28: core/i18n.json has zero duplicate keys */
+  const i18nRaw = fs.readFileSync(path.join(REPO, 'core', 'i18n.json'), 'utf8');
+  const seen = new Set();
+  const dups = [];
+  for (const line of i18nRaw.split('\n')) {
+    const m = line.match(/^\s*"((?:\\.|[^"\\])*)"\s*:/);
+    if (!m) continue;
+    if (seen.has(m[1])) dups.push(m[1]);
+    else seen.add(m[1]);
+  }
+  assert.deepEqual(dups, [], 'core/i18n.json must contain zero duplicate keys');
+  const i18nObj = JSON.parse(i18nRaw);
+  assert.equal(i18nObj['Open in Side Panel'], '在侧边面板中打开');
+
+  /* #27: statusline readStdinText decodes split multi-byte UTF-8 CJK bytes cleanly */
+  const sl = await import(pathToFileURL(path.join(REPO, 'cli', 'statusline.mjs')).href);
+  const fullBuf = Buffer.from(JSON.stringify({ model: { display_name: '中文模型' } }), 'utf8');
+  const zhByteIdx = fullBuf.indexOf(Buffer.from('中', 'utf8')) + 1; // split right inside 3-byte UTF-8 char
+  async function* splitStream() {
+    yield fullBuf.subarray(0, zhByteIdx);
+    yield fullBuf.subarray(zhByteIdx);
+  }
+  const decoded = await sl.readStdinText(splitStream());
+  assert.equal(JSON.parse(decoded).model.display_name, '中文模型', 'split UTF-8 CJK chunk decoded without replacement char');
+
+  /* #25: Single child element streaming from 1 line -> 46 lines triggers code fold */
+  const customJsSrc = fs.readFileSync(path.join(REPO, 'user', 'custom.js'), 'utf8');
+  const dom = new JSDOM(
+    `<!doctype html><html><body>
+      <div data-testid="planner-response-text">
+        <div class="code-wrap relative whitespace-pre-wrap my-2 rounded-xl bg-muted border">
+          <div class="min-h-7 relative box-border flex flex-row items-center justify-between rounded-t border-b border-border px-2 py-0.5">
+            <div class="font-sans text-base text-muted-foreground">python</div>
+            <div class="flex flex-row items-center gap-2 justify-end"><button type="button" aria-label="Copy code"></button></div>
+          </div>
+          <div class="p-3"><div class="code-block w-full text-sm cursor-text" dir="ltr"><span id="single-child">line 1</span></div></div>
+        </div>
+      </div>
+    </body></html>`,
+    { url: 'http://127.0.0.1/c/c-1', pretendToBeVisual: true, runScripts: 'outside-only' }
+  );
+  const { window } = dom;
+  const doc = window.document;
+  window.ctx = { modules: { claudeUxCodeFold: true }, onCleanup: () => {} };
+  window.eval(customJsSrc);
+  try {
+    const wrap = doc.querySelector('.code-wrap');
+    assert.notEqual(wrap.getAttribute('data-ag-code-long'), 'true', '1-line code block is not folded');
+    doc.getElementById('single-child').textContent = Array.from({ length: 46 }, (_, i) => `line ${i + 1}`).join('\n');
+    await new Promise((r) => setTimeout(r, 120));
+    assert.equal(wrap.getAttribute('data-ag-code-long'), 'true', 'streamed 46-line single-child code block invalidates cache and folds');
+  } finally {
+    window.__agClaudeUxDispose();
+    window.close();
+  }
+});
