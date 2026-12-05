@@ -5269,14 +5269,16 @@ test('[Projects Quick Drawer] Projects sits below Skills, defaults collapsed, so
   try {
     await new Promise((r) => setTimeout(r, 30));
 
-    /* 1. Projects nav sits directly below Skills & Customizations */
+    /* 1. Projects nav sits directly below Automations and above Skills & Customizations */
+    const autoBtn = doc.querySelector('[data-testid="automations-button"]');
     const skillsLink = doc.querySelector('a[href="/customizations"]');
     const projBtn = doc.getElementById('ag-claude-projects-nav-btn');
     const drawer = doc.getElementById('ag-claude-projects-drawer');
     assert.ok(projBtn, 'Projects nav button mounted');
-    assert.equal(skillsLink.nextElementSibling, projBtn, 'Projects nav sits directly below Skills & Customizations');
+    assert.equal(autoBtn.nextElementSibling, projBtn, 'Projects nav sits directly below Automations');
     assert.ok(drawer, 'Projects quick drawer mounted');
     assert.equal(projBtn.nextElementSibling, drawer, 'Quick drawer sits directly after Projects nav');
+    assert.equal(drawer.nextElementSibling, skillsLink, 'Skills & Customizations sits directly below Projects');
 
     /* 2. Defaults collapsed on fresh load */
     assert.equal(drawer.getAttribute('data-open'), 'false', 'quick drawer defaults to collapsed');
@@ -6567,5 +6569,109 @@ test('[Codex Audit P2 · Streaming CodeFold, i18n Duplicates & CLI UTF-8] single
   } finally {
     window.__agClaudeUxDispose();
     window.close();
+  }
+});
+
+test('[v2.38.0 Sidebar Plugins Row] mounts Projects nav button and quick drawer as direct children of sidebar-navigation-items instead of inside horizontal group/plugin-row', { skip: skipDom }, async () => {
+  const customJsSrc = fs.readFileSync(path.join(REPO, 'user', 'custom.js'), 'utf8');
+
+  /* Case 1: with horizontal group/plugin-row + sibling plugin-nav-items */
+  {
+    const dom = new JSDOM(
+      `<!doctype html><html><body>
+        <aside class="bg-sidebar">
+          <div data-testid="sidebar-navigation-items" class="flex flex-col gap-1">
+            <a data-testid="new-conversation-button" href="/" class="agy-button w-full">New conversation</a>
+            <button data-testid="automations-button" class="agy-button w-full">Automations</button>
+            <div class="group/plugin-row relative flex w-full items-center">
+              <a data-testid="plugins-button" href="/customizations" class="agy-button w-full">Plugins</a>
+              <button data-testid="plugins-nav-more-button" aria-label="More">⋮</button>
+            </div>
+            <div data-testid="plugin-nav-items" class="contents">
+              <a data-testid="plugin-sidebar-mcp-app-item" href="/view/mcp-app%2Fdemo" class="agy-button w-full">Demo App</a>
+            </div>
+          </div>
+        </aside>
+      </body></html>`,
+      { url: 'http://127.0.0.1/c/c-1', pretendToBeVisual: true, runScripts: 'outside-only' }
+    );
+    const { window } = dom;
+    const doc = window.document;
+    window.ctx = { modules: { claudeUxProjects: true, claudeUxHideSidebarProjects: false }, onCleanup: () => {} };
+    window.eval(customJsSrc);
+    try {
+      await new Promise((r) => setTimeout(r, 40));
+      const navItems = doc.querySelector('[data-testid="sidebar-navigation-items"]');
+      const autoBtn = doc.querySelector('[data-testid="automations-button"]');
+      const pluginRow = doc.querySelector('.group\\/plugin-row');
+      const pluginNavItems = doc.querySelector('[data-testid="plugin-nav-items"]');
+      const projBtn = doc.getElementById('ag-claude-projects-nav-btn');
+      const projDrawer = doc.getElementById('ag-claude-projects-drawer');
+
+      assert.ok(projBtn, 'Projects nav button mounted');
+      assert.ok(projDrawer, 'Projects quick drawer mounted');
+      assert.equal(projBtn.parentElement, navItems, 'Projects nav button is a direct child of sidebar-navigation-items');
+      assert.equal(projDrawer.parentElement, navItems, 'Projects quick drawer is a direct child of sidebar-navigation-items');
+      assert.equal(pluginRow.children.length, 2, 'group/plugin-row keeps only its 2 native children');
+      assert.equal(pluginRow.querySelector('#ag-claude-projects-nav-btn'), null, 'Projects nav button is not inside group/plugin-row');
+      assert.equal(pluginRow.querySelector('#ag-claude-projects-drawer'), null, 'Projects drawer is not inside group/plugin-row');
+      assert.equal(autoBtn.nextElementSibling, projBtn, 'Projects nav button sits directly after Automations');
+      assert.equal(projBtn.nextElementSibling, projDrawer, 'Projects quick drawer sits directly after Projects nav button');
+      assert.equal(projDrawer.nextElementSibling, pluginRow, 'Plugins row sits directly below Projects');
+      assert.equal(pluginRow.nextElementSibling, pluginNavItems, 'pinned plugin items stay directly below Plugins row');
+
+      /* Clicking Projects opens overlay, clicking pinned plugin app item closes overlay */
+      projBtn.click();
+      const projView = doc.getElementById('ag-claude-projects-view');
+      assert.ok(projView, 'Projects overlay mounted');
+      assert.equal(projView.getAttribute('data-open'), 'true', 'Projects overlay opened');
+      const mcpAppItem = doc.querySelector('[data-testid="plugin-sidebar-mcp-app-item"]');
+      mcpAppItem.click();
+      assert.equal(projView.getAttribute('data-open'), 'false', 'clicking pinned MCP app item closes Projects overlay');
+    } finally {
+      window.__agClaudeUxDispose();
+      window.close();
+    }
+  }
+
+  /* Case 2: without plugin-nav-items (only horizontal group/plugin-row) */
+  {
+    const dom = new JSDOM(
+      `<!doctype html><html><body>
+        <aside class="bg-sidebar">
+          <div data-testid="sidebar-navigation-items" class="flex flex-col gap-1">
+            <a data-testid="new-conversation-button" href="/" class="agy-button w-full">New conversation</a>
+            <button data-testid="automations-button" class="agy-button w-full">Automations</button>
+            <div class="group/plugin-row relative flex w-full items-center">
+              <a data-testid="plugins-button" href="/customizations" class="agy-button w-full">Plugins</a>
+              <button data-testid="plugins-nav-more-button" aria-label="More">⋮</button>
+            </div>
+          </div>
+        </aside>
+      </body></html>`,
+      { url: 'http://127.0.0.1/c/c-2', pretendToBeVisual: true, runScripts: 'outside-only' }
+    );
+    const { window } = dom;
+    const doc = window.document;
+    window.ctx = { modules: { claudeUxProjects: true, claudeUxHideSidebarProjects: false }, onCleanup: () => {} };
+    window.eval(customJsSrc);
+    try {
+      await new Promise((r) => setTimeout(r, 40));
+      const navItems = doc.querySelector('[data-testid="sidebar-navigation-items"]');
+      const autoBtn = doc.querySelector('[data-testid="automations-button"]');
+      const pluginRow = doc.querySelector('.group\\/plugin-row');
+      const projBtn = doc.getElementById('ag-claude-projects-nav-btn');
+      const projDrawer = doc.getElementById('ag-claude-projects-drawer');
+
+      assert.ok(projBtn, 'Projects nav button mounted');
+      assert.ok(projDrawer, 'Projects quick drawer mounted');
+      assert.equal(projBtn.parentElement, navItems, 'Projects nav button is a direct child of sidebar-navigation-items');
+      assert.equal(pluginRow.children.length, 2, 'group/plugin-row retains only its 2 native children');
+      assert.equal(autoBtn.nextElementSibling, projBtn, 'Projects nav button sits directly after Automations');
+      assert.equal(projDrawer.nextElementSibling, pluginRow, 'Plugins row sits directly below Projects');
+    } finally {
+      window.__agClaudeUxDispose();
+      window.close();
+    }
   }
 });

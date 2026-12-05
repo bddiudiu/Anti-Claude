@@ -13516,7 +13516,7 @@
     }
     if (
       t.closest(
-        'a[href="/"], [data-testid="new-conversation-button"], [data-testid="automations-button"], a[href="/customizations"], [data-testid="settings-button"], [data-testid="conversation-row-sidebar"], #ag-claude-recent-section [data-ag-recent-new]'
+        'a[href="/"], [data-testid="new-conversation-button"], [data-testid="automations-button"], a[href="/customizations"], [data-testid="plugins-button"], [data-testid="plugin-sidebar-mcp-app-item"], [data-testid="settings-button"], [data-testid="conversation-row-sidebar"], #ag-claude-recent-section [data-ag-recent-new]'
       ) ||
       (t.closest('#ag-claude-recent-section .ag-recent-row') &&
         !t.closest('[data-ag-recent-pin], [data-ag-recent-menu], [data-ag-recent-rename-input]'))
@@ -17369,7 +17369,7 @@
         }
       });
     }
-    if (drawer.previousElementSibling !== navBtn) {
+    if (drawer.parentElement !== navBtn.parentElement || drawer.previousElementSibling !== navBtn) {
       navBtn.insertAdjacentElement('afterend', drawer);
     }
     if (!projectsQuickDrawerOpen) {
@@ -17496,12 +17496,19 @@
         }
       });
     }
-    /* Keep positioned directly below Skills & Customizations (`/customizations`), falling back to Automations */
-    const navParent = autoBtn.parentElement;
-    const skillsAnchor =
-      navParent.querySelector('a[href="/customizations"], [data-testid="customizations-button"]') || autoBtn;
-    if (navBtn.previousElementSibling !== skillsAnchor) {
-      skillsAnchor.insertAdjacentElement('afterend', navBtn);
+    /* Keep positioned as a direct child of the vertical sidebar nav list (`sidebar-navigation-items`),
+       directly below Automations and above Plugins / Skills & Customizations (and its pinned plugin items) */
+    const navParent = autoBtn.closest('[data-testid="sidebar-navigation-items"]') || autoBtn.parentElement;
+    const directChildOf = (el, parent) => {
+      let cur = el;
+      while (cur && cur.parentElement && cur.parentElement !== parent) {
+        cur = cur.parentElement;
+      }
+      return cur && cur.parentElement === parent ? cur : null;
+    };
+    const anchor = directChildOf(autoBtn, navParent) || autoBtn;
+    if (navBtn.parentElement !== navParent || navBtn.previousElementSibling !== anchor) {
+      anchor.insertAdjacentElement('afterend', navBtn);
     }
     updateProjectsNavActiveVisual();
     syncProjectsQuickDrawer();
