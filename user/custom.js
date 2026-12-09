@@ -8832,6 +8832,13 @@
     if (uxI18nDictCi && typeof uxI18nDictCi[trimmed.toLowerCase()] === 'string') {
       return uxI18nDictCi[trimmed.toLowerCase()];
     }
+    if (trimmed.endsWith('...') || trimmed.endsWith('…')) {
+      const base = (trimmed.endsWith('...') ? trimmed.slice(0, -3) : trimmed.slice(0, -1)).trim();
+      const hit =
+        (typeof dict[base] === 'string' && dict[base]) ||
+        (uxI18nDictCi && typeof uxI18nDictCi[base.toLowerCase()] === 'string' && uxI18nDictCi[base.toLowerCase()]);
+      if (hit) return hit.endsWith('...') || hit.endsWith('…') ? hit : `${hit}...`;
+    }
     if (trimmed.endsWith('.')) {
       const base = trimmed.slice(0, -1);
       const hit =
@@ -8853,6 +8860,7 @@
     }
     if ((m = trimmed.match(UX_RE_RUNNING_FOR))) return `已运行 ${m[1]}`;
     if (!inHdr && (m = trimmed.match(UX_RE_RUNNING_CMD))) return `正在运行 ${m[1]}`;
+    if ((m = trimmed.match(/^No settings match\s+(.+)$/i))) return `未找到匹配的设置：${m[1]}`;
     if ((m = trimmed.match(/^(\d+)\s+files?\s+changed$/i))) return `${m[1]} 个文件变更`;
     if ((m = trimmed.match(/^(\d+)\s+tools?$/i))) return `${m[1]} 个工具`;
     if ((m = trimmed.match(/^(\d+)\s+updates?$/i))) return `${m[1]} 条进展`;

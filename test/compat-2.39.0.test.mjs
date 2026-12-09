@@ -321,3 +321,196 @@ test('[v2.39 BYOK] quota popover displays personal Gemini API Key billing notice
     dom.window.close();
   }
 });
+
+test('[v2.39 Settings Search Theme & Dark Mode] sidebar and sticky search header share surface tokens across all color configs', { skip: skipDom }, () => {
+  const baseCss = fs.readFileSync(path.join(REPO, 'core', 'base.css'), 'utf8');
+  const customCss = fs.readFileSync(path.join(REPO, 'user', 'custom.css'), 'utf8');
+
+  // 1. Structural CSS assertions for sticky flush top, surface parity, dark mode & custom theme yield
+  assert.match(
+    customCss,
+    /\[data-testid="settings-sidebar"\]\s*>\s*div\.overflow-y-auto:has\(\[data-testid="settings-search-input"\]\)\s*\{[^}]*padding-top:\s*0\s*!important;/,
+    'settings sidebar scroll wrapper with search input must have padding-top: 0 to avoid top gap seam'
+  );
+  assert.match(
+    customCss,
+    /html body \[data-testid="settings-sidebar"\] :is\(div\.sticky,\s*\.bg-sidebar\):not\(\[data-has-browser-hole="true"\]\):has\(\[data-testid="settings-search-input"\]\)\s*\{[^}]*background-color:\s*var\(--ag-settings-sb-bg\)\s*!important;/,
+    'sticky search bar wrapper must use --ag-settings-sb-bg and out-specify core/base.css .bg-sidebar'
+  );
+  assert.match(
+    customCss,
+    /html\[data-ag-native-theme="1"\] body \[data-testid="settings-sidebar"\]\s*\{[^}]*--ag-settings-sb-bg:\s*var\(--sidebar,\s*var\(--background\)\);/,
+    'custom/native color configs must yield settings sidebar background to native --sidebar'
+  );
+  assert.match(
+    customCss,
+    /html\[data-ag-native-theme="1"\] body \.ag-cux-settings-subrow/,
+    'UI Enhancements subrow must adapt under custom/native themes'
+  );
+  assert.match(
+    customCss,
+    /html\[data-ag-native-theme="1"\] body #ag-claude-ux-settings-panel \.ag-claude-switch\[aria-checked="false"\]/,
+    'UI Enhancements unchecked switch must adapt under custom/native themes'
+  );
+
+  // 2. Live JSDOM token resolution across Default Light, Default Dark, body.theme-dark, and Custom Light/Dark Themes
+  const dom = new JSDOM(
+    `<!doctype html><html data-ag-theme-mode="light"><head>
+      <style id="ag-custom-fonts">${baseCss}</style>
+      <style id="antigravity-user-custom-style">${customCss}</style>
+    </head><body class="theme-standalone theme-light">
+      <div data-testid="settings-sidebar" class="h-full w-full flex flex-col bg-sidebar">
+        <div class="flex-1 flex flex-col gap-1 pb-3 overflow-y-auto">
+          <div class="flex flex-col gap-1">
+            <div class="sticky top-0 bg-sidebar px-2 pt-3 pb-1">
+              <div class="agy-field"><input data-testid="settings-search-input" placeholder="Search settings" /></div>
+            </div>
+            <p data-testid="settings-search-empty">No settings match “foo”</p>
+            <ul data-testid="settings-search-results" role="listbox">
+              <li role="option" aria-selected="true"><span>Appearance</span><span>Settings › Appearance</span></li>
+            </ul>
+          </div>
+        </div>
+      </div>
+      <div id="ag-claude-ux-settings-panel">
+        <div class="ag-cux-settings-subrow"><span class="ag-cux-range-val">2,000</span></div>
+      </div>
+    </body></html>`,
+    { url: 'https://127.0.0.1:61999/' }
+  );
+
+  try {
+    const { window } = dom;
+    const doc = window.document;
+    const htmlEl = doc.documentElement;
+    const bodyEl = doc.body;
+    const sb = doc.querySelector('[data-testid="settings-sidebar"]');
+    const scrollWrap = sb.querySelector(':scope > div.overflow-y-auto');
+    const stickyHdr = sb.querySelector('div.sticky');
+    const rangeVal = doc.querySelector('.ag-cux-range-val');
+
+    // (a) Default Claude Light
+    assert.equal(window.getComputedStyle(scrollWrap).paddingTop, '0px', 'scroll container with search input must have 0px top padding');
+    let sbStyle = window.getComputedStyle(sb);
+    let stickyStyle = window.getComputedStyle(stickyHdr);
+    assert.equal(sbStyle.getPropertyValue('--ag-settings-sb-bg').trim(), '#FFFFFF');
+    assert.equal(sbStyle.backgroundColor, 'rgb(255, 255, 255)');
+    assert.equal(stickyStyle.backgroundColor, sbStyle.backgroundColor, 'sticky search header must match settings-sidebar in Default Light');
+    assert.equal(sbStyle.getPropertyValue('--ag-settings-sb-active-bg').trim(), '#E5E5E5');
+    assert.equal(sbStyle.getPropertyValue('--ag-settings-sb-heading-fg').trim(), '#5C5B57');
+
+    // (b) Default Claude Dark (with data-ag-theme-mode="dark")
+    htmlEl.setAttribute('data-ag-theme-mode', 'dark');
+    bodyEl.className = 'theme-standalone theme-dark';
+    sbStyle = window.getComputedStyle(sb);
+    stickyStyle = window.getComputedStyle(stickyHdr);
+    assert.equal(sbStyle.getPropertyValue('--ag-settings-sb-bg').trim(), '#191918');
+    assert.equal(sbStyle.backgroundColor, 'rgb(25, 25, 24)');
+    assert.equal(stickyStyle.backgroundColor, sbStyle.backgroundColor, 'sticky search header must match settings-sidebar in Default Dark');
+    assert.equal(sbStyle.getPropertyValue('--ag-settings-sb-active-bg').trim(), '#30302E');
+    assert.equal(sbStyle.getPropertyValue('--ag-settings-sb-fg-active').trim(), '#FFFFFF');
+
+    // (c) Antigravity body.theme-dark even without data-ag-theme-mode="dark"
+    htmlEl.removeAttribute('data-ag-theme-mode');
+    bodyEl.className = 'theme-standalone theme-dark';
+    sbStyle = window.getComputedStyle(sb);
+    stickyStyle = window.getComputedStyle(stickyHdr);
+    assert.equal(sbStyle.getPropertyValue('--ag-settings-sb-bg').trim(), '#191918');
+    assert.equal(stickyStyle.backgroundColor, sbStyle.backgroundColor, 'sticky search header must match settings-sidebar under body.theme-dark');
+    assert.equal(sbStyle.getPropertyValue('--ag-settings-sb-active-bg').trim(), '#30302E');
+
+    // (d) Custom / Native Light Theme (html[data-ag-native-theme="1"], e.g. Solarized / custom light seed)
+    htmlEl.setAttribute('data-ag-theme-mode', 'light');
+    htmlEl.setAttribute('data-ag-native-theme', '1');
+    bodyEl.className = 'theme-standalone theme-light';
+    htmlEl.style.setProperty('--sidebar', '#F3EFE6');
+    htmlEl.style.setProperty('--sidebar-secondary', '#E4DEC9');
+    htmlEl.style.setProperty('--muted-foreground', '#657B83');
+    htmlEl.style.setProperty('--foreground', '#073642');
+    htmlEl.style.setProperty('--secondary', '#EEE8D5');
+    sbStyle = window.getComputedStyle(sb);
+    stickyStyle = window.getComputedStyle(stickyHdr);
+    assert.equal(sbStyle.backgroundColor, 'rgb(243, 239, 230)');
+    assert.equal(stickyStyle.backgroundColor, sbStyle.backgroundColor, 'sticky search header must match settings-sidebar in Custom Light');
+    assert.equal(sbStyle.getPropertyValue('--ag-settings-sb-active-bg').trim(), '#E4DEC9');
+    assert.equal(sbStyle.getPropertyValue('--ag-settings-sb-heading-fg').trim(), '#657B83');
+    assert.equal(window.getComputedStyle(rangeVal).backgroundColor, 'rgb(238, 232, 213)');
+
+    // (e) Custom / Native Dark Theme (html[data-ag-native-theme="1"] + theme-dark, e.g. Tokyo Night)
+    htmlEl.setAttribute('data-ag-theme-mode', 'dark');
+    bodyEl.className = 'theme-standalone theme-dark';
+    htmlEl.style.setProperty('--sidebar', '#16161E');
+    htmlEl.style.setProperty('--sidebar-secondary', '#282B3C');
+    htmlEl.style.setProperty('--muted-foreground', '#787C99');
+    htmlEl.style.setProperty('--foreground', '#C0CAF5');
+    htmlEl.style.setProperty('--secondary', '#24283B');
+    sbStyle = window.getComputedStyle(sb);
+    stickyStyle = window.getComputedStyle(stickyHdr);
+    assert.equal(sbStyle.backgroundColor, 'rgb(22, 22, 30)');
+    assert.equal(stickyStyle.backgroundColor, sbStyle.backgroundColor, 'sticky search header must match settings-sidebar in Custom Dark');
+    assert.equal(sbStyle.getPropertyValue('--ag-settings-sb-active-bg').trim(), '#282B3C');
+    assert.equal(sbStyle.getPropertyValue('--ag-settings-sb-fg-active').trim(), '#C0CAF5');
+    assert.equal(window.getComputedStyle(rangeVal).backgroundColor, 'rgb(36, 40, 59)');
+  } finally {
+    dom.window.close();
+  }
+});
+
+test('[v2.39 Settings Search i18n] translates Search settings, Search shortcuts..., Clear search, and empty state', { skip: skipDom }, async () => {
+  const dict = JSON.parse(fs.readFileSync(path.join(REPO, 'core', 'i18n.json'), 'utf8'));
+  const html = `
+    <div id="root">
+      <div data-split-root="true">
+        <div>
+          <div data-testid="settings-sidebar">
+            <div class="overflow-y-auto">
+              <div>
+                <div class="sticky top-0 bg-sidebar px-2 pt-3 pb-1">
+                  <div class="agy-field">
+                    <input data-settings-search="true" data-testid="settings-search-input" aria-label="Search settings" placeholder="Search settings" value="" />
+                    <button type="button" id="clear-search-btn" aria-label="Clear search">x</button>
+                  </div>
+                </div>
+                <p id="empty-single" data-testid="settings-search-empty">No settings match “foo”</p>
+                <p id="empty-split" data-testid="settings-search-empty"></p>
+                <ul data-testid="settings-search-results" role="listbox" aria-label="Settings search results"></ul>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div>
+          <input id="shortcuts-search" placeholder="Search shortcuts..." />
+          <input id="ellipsis-fallback" placeholder="Add Shortcut..." />
+        </div>
+      </div>
+    </div>`;
+
+  const { dom, window, doc } = bootCustomJs(html, { i18n: true }, (win, d) => {
+    win.ctx.dict = dict;
+    const splitEl = d.getElementById('empty-split');
+    splitEl.appendChild(d.createTextNode('No settings match “'));
+    splitEl.appendChild(d.createTextNode('bar'));
+    splitEl.appendChild(d.createTextNode('”'));
+  });
+
+  try {
+    await sleep(80);
+    const searchInp = doc.querySelector('[data-testid="settings-search-input"]');
+    const clearBtn = doc.getElementById('clear-search-btn');
+    const resultsList = doc.querySelector('[data-testid="settings-search-results"]');
+    const shortcutsInp = doc.getElementById('shortcuts-search');
+    const fallbackInp = doc.getElementById('ellipsis-fallback');
+
+    assert.equal(searchInp.getAttribute('placeholder'), '搜索设置');
+    assert.equal(searchInp.getAttribute('aria-label'), '搜索设置');
+    assert.equal(clearBtn.getAttribute('aria-label'), '清除搜索');
+    assert.equal(resultsList.getAttribute('aria-label'), '设置搜索结果');
+    assert.equal(shortcutsInp.getAttribute('placeholder'), '搜索快捷键...');
+    assert.equal(fallbackInp.getAttribute('placeholder'), '添加快捷键...');
+    assert.equal(doc.getElementById('empty-single').textContent, '未找到匹配的设置：“foo”');
+    assert.equal(doc.getElementById('empty-split').textContent, '未找到匹配的设置：“bar”');
+  } finally {
+    try { window.__agClaudeUxDispose(); } catch {}
+    dom.window.close();
+  }
+});
